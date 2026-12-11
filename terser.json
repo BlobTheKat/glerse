@@ -1,0 +1,7 @@
+{
+  "module": true,
+  "ecma": 2022,
+  "compress": { "passes": 5, "unsafe_arrows": true, "pure_getters": true, "keep_fargs": false, "inline": 1 },
+  "mangle": true,
+  "format": { "preserve_annotations": true }
+}

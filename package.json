@@ -1,0 +1,30 @@
+{
+  "name": "glerse",
+  "version": "0.1.0",
+  "description": "Tiny GLSL ES 3.00 parser producing a resolved, typed IR",
+  "type": "module",
+  "main": "dst/glerse.min.js",
+  "exports": {
+    ".": "./dst/glerse.min.js",
+    "./lax": "./dst/glerse.lax.min.js",
+    "./wasm": "./dst/glerse-wasm.min.js",
+    "./wasm/lax": "./dst/glerse-wasm.lax.min.js",
+    "./wasm/src": "./src/glerse-wasm.js",
+    "./wgsl": "./dst/glerse-wgsl.min.js",
+    "./wgsl/lax": "./dst/glerse-wgsl.lax.min.js",
+    "./wgsl/src": "./src/glerse-wgsl.js",
+    "./src": "./src/glerse.js"
+  },
+  "files": [
+    "src",
+    "dst"
+  ],
+  "scripts": {
+    "build": "node build.js",
+    "build:lax": "node build.js lax",
+    "test": "node --test --test-timeout=60000"
+  },
+  "devDependencies": {
+    "terser": "^5"
+  }
+}
