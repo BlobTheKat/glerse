@@ -13,6 +13,9 @@
     "./wgsl": "./dst/glerse-wgsl.min.js",
     "./wgsl/lax": "./dst/glerse-wgsl.lax.min.js",
     "./wgsl/src": "./src/glerse-wgsl.js",
+    "./direct": "./dst/glerse-direct.min.js",
+    "./direct/lax": "./dst/glerse-direct.lax.min.js",
+    "./direct/src": "./src/glerse-direct.js",
     "./src": "./src/glerse.js"
   },
   "files": [

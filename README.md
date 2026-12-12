@@ -1,6 +1,6 @@
 # glerse
 
-A tiny GLSL ES 3.00 parser. It produces a typed IR with names already resolved, meant as the input to a WGSL or WASM backend. A [WASM backend](#wasm-backend) and a [WGSL backend](#wgsl-backend) are included. Built-ins are supplied by the caller, so you can define your own kinds of shader.
+A tiny GLSL ES 3.00 parser. It produces a typed IR with names already resolved, meant as the input to a WGSL or WASM backend. A [WASM backend](#wasm-backend) and a [WGSL backend](#wgsl-backend) are included, as well as a [direct build](#direct-build) that compiles GLSL to WASM without the IR. Built-ins are supplied by the caller, so you can define your own kinds of shader.
 
 ```js
 import { parse, builtins } from 'glerse'
@@ -9,8 +9,8 @@ const { structs, globals, functions } = parse(source, builtins.es300Fragment)  /
 
 ## Files
 
-- `src/`: the sources. `glerse.js` is the parser, `glerse-wasm.js` and `glerse-wgsl.js` are the backends.
-- `dst/`: the minified files that the package exports. `npm run build` writes `glerse.min.js`, `glerse-wasm.min.js` and `glerse-wgsl.min.js`, and `npm run build:lax` writes [`glerse.lax.min.js`](#lax-build), [`glerse-wasm.lax.min.js`](#wasm-backend) and [`glerse-wgsl.lax.min.js`](#wgsl-backend). Run them after changing `src/`.
+- `src/`: the sources. `glerse.js` is the parser, `glerse-wasm.js` and `glerse-wgsl.js` are the backends. `glerse-direct.js` and `glerse-direct-wasm.js` are the direct build's parser and code generator.
+- `dst/`: the minified files that the package exports. `npm run build` writes `glerse.min.js`, `glerse-wasm.min.js`, `glerse-wgsl.min.js` and `glerse-direct.min.js`, and `npm run build:lax` writes [`glerse.lax.min.js`](#lax-build), [`glerse-wasm.lax.min.js`](#wasm-backend), [`glerse-wgsl.lax.min.js`](#wgsl-backend) and [`glerse-direct.lax.min.js`](#direct-build). Run them after changing `src/`.
 - `test/`: `npm test` builds and tests its own variants of the parser. For the WGSL backend it compares the output with `test/wgsl/snapshot.json` (`UPDATE_SNAPSHOT=1` writes a new one after an intended change) and validates it with naga if `deno` is installed. `WGSL_GPU=1` also runs each test shader in WebGL2 and its WGSL in WebGPU in headless Chrome, and compares the pixels. `node test/wgsl/bench.mjs` times the backend.
 
 ## Build switches
@@ -121,6 +121,37 @@ shader.get('color')    // [0, 0.501..., 0.500..., 1]
 
 - `STRICT`: when `true`, type errors that the parser does not find, such as `float x = true;`, throw a `TypeError`. When `false`, there are no checks, and the size is 17.6 / 7.8 KB. `npm run build:lax` writes this build as `dst/glerse-wasm.lax.min.js`, available as `glerse/wasm/lax`, with `SAFE` as it is in the source.
 - `SAFE`: when `true`, shaders are predictable where GLSL leaves the outcome undefined: indices are clamped, `x % 0` is 0, and variables without an initializer are 0. When `false`, an index out of range accesses other variables or traps, `x % 0` traps for scalars, and variables start with leftover values, also from earlier invocations. Anything that GLSL ES 3.00 defines is the same in both. The size hardly changes. Shaders only get much faster if they have large arrays without an initializer, which are otherwise cleared at each declaration.
+
+## Direct build
+
+`glerse/direct` turns GLSL into a WebAssembly module in one pass, without building the IR. It does the same as `glerse/lax` with `glerse/wasm/lax`, but `glerse/direct/lax` is one file of 32.7 / 14.2 KB minified / gzipped instead of 15.3 + 17.6 / 6.9 + 7.8 KB, and transpiles about 30% faster. The modules it makes run as fast and are about 2% smaller in total, though a few are slightly larger.
+
+```js
+import { compile, instantiate, builtins } from 'glerse/direct'
+
+const shader = await instantiate(compile(source, builtins.es300Fragment), env)
+```
+
+- `compile(source, builtins, { exports })` returns what `compile` of the [WASM backend](#wasm-backend) returns, and `instantiate` is the same. Everything said there about values, imports, calls, memory and invocations holds here too.
+- `define(source, base)` and `builtins` work as in the [parser](#built-ins). The body of a function from `define` is kept as text and compiled into each shader that calls it.
+- There is no `parse`, and no IR.
+
+**Differences** from the parser and the WASM backend:
+
+- There are no checks, as with `STRICT = false` in both. Incorrect programs are undefined behaviour, but compiling always terminates. Use it for shaders that already pass the strict builds.
+- Recursion is not rejected. It works, within the WASM stack.
+- Functions and globals that the exports do not use are always left out, as with `unused`.
+- Whether an array or struct is kept in WASM locals or in memory depends on its size and on whether the source indexes a variable with the same name with a non-constant index anywhere. This only affects speed.
+
+**Build switches** at the top of `src/glerse-direct.js`: `BUILTINS`, as in the [parser](#build-switches), and these `OPTIMIZATIONS`, all off by default:
+
+- `locals` (no size cost): local variables that are never written to after a constant initializer count as constants.
+- `math` (352 / 157 bytes): the same as in the parser. Results can differ in the last bit.
+- `branches` (95 / 43 bytes): an `if` or `?:` with a constant condition compiles only the side that runs. With `locals`, this includes conditions that only become constant through `locals`.
+
+`SAFE` at the top of `src/glerse-direct-wasm.js` is the same as in the WASM backend.
+
+`npm run build` writes `dst/glerse-direct.min.js` with the switches as they are in `src/`. `npm run build:lax` writes `dst/glerse-direct.lax.min.js`, available as `glerse/direct/lax`, with `DIRECT_LAX` from `build.js`: no default built-ins, `math` and `branches`. `build(switches, DIRECT)` builds other combinations, as for the parser.
 
 ## WGSL backend
 
