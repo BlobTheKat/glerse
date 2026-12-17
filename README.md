@@ -211,7 +211,9 @@ const { pipeline: fn, module } = await link({
 table.set(index, fn)  // the gm_pipeline of a gm_draw is this index in the rasteriser's table
 ```
 
-For each quad of the tile that the mask covers, the pipeline:
+Once per call, the pipeline copies the uniforms and sets the flat inputs (those declared `flat`, and those without floats). It then computes every expression of the shader that has no effects and reads only these and constants, and keeps the results in the static memory. The shader reads them from there instead of computing them for each quad. They are computed even if the shader would not reach them, which is safe as nothing traps.
+
+Then, for each quad of the tile that the mask covers, the pipeline:
 
 1. Sets the inputs from the planes of the `gm_frag`, and `gl_FragCoord` from the tile and `inv_w`.
 2. Tests depth and stencil, if the shader does not write `gl_FragDepth`. A quad with no lane left to write skips the shader. Lanes that fail a test still run it when the shader can discard and the stencil state writes, as they write the stencil unless they discard.

@@ -243,6 +243,41 @@ for (const { label, parse, builtins: { es300Fragment }, pipeline } of variants) 
     }, () => [0, 0, 0, 0], x => x < 8)
   })
 
+  test(`${label}: invariant expressions are hoisted out of the quads`, async () => {
+    // tint.x * scale + 1., tint.y + scale (in a function), sqrt(tint.z) * float(id) (in a branch) and k[id % 3] * scale
+    // only read uniforms and the flat id. The loop's index makes k[(id + i) % 3] vary.
+    const link = prepare(`in vec2 uv; flat in int id; uniform vec4 tint; uniform float scale; uniform float k[3]; out vec4 color;
+      float f(float x) { return x * (tint.y + scale); }
+      void main() {
+        float g = tint.x * scale + 1., a = 0.;
+        for (int i = 0; i < 3; i++) a += k[(id + i) % 3] * .1;
+        if (uv.x > .3) a += sqrt(tint.z) * float(id);
+        color = vec4(f(uv.x), g * .1, a, k[id % 3] * scale);
+      }`)
+    const k = [2, 3, 5], id = 2, [tx, ty] = BINDINGS_DATA, scale = SPRITE_DATA[1]
+    const view = await draw(link, { inputs: INPUTS, uniforms: { ...UNIFORMS, k: { bindings: 16 } }, targets: [{ format: 'rgba32float' }] },
+      { planes: UV, targets: [[16, () => {}]], bindings: [...BINDINGS_DATA, ...k], sprite: SPRITE_DATA })
+    const loop = [0, 1, 2].reduce((a, i) => f32(a + f32(k[(id + i) % 3] * f32(.1))), 0), g = f32(f32(f32(tx) * scale) + 1)
+    check(view, 0, 16, (v, at) => [0, 1, 2, 3].map(i => v.getFloat32(at + 4 * i, true)), (x, y) => {
+      const u = at(UV[1], x, y)
+      return [f32(u * f32(f32(ty) + scale)), f32(g * f32(.1)), u > .3 ? f32(loop + id * .5) : loop, f32(k[id % 3] * scale)]
+    }, () => [0, 0, 0, 0])
+
+    // One more function, the one that computes them, only if something is hoisted.
+    const leb = (b, i) => { let n = 0, s = 0; while (b[i] & 128) n |= (b[i++] & 127) << s, s += 7; return [n | b[i] << s, i + 1] }
+    const functions = src => {
+      const b = prepare(`in float x; uniform float s; out vec4 color; void main() { color = ${src}; }`).compile({ targets: [{ format: 'rgba8unorm' }], inputs: { x: 1 } })
+      for (let i = 8; i < b.length;) {
+        const id = b[i], [size, at] = leb(b, i + 1)
+        if (id == 10) return leb(b, at)[0]
+        i = at + size
+      }
+    }
+    const plain = functions('vec4(s)')
+    assert.equal(functions('vec4(x * 2.)'), plain)
+    assert.equal(functions('vec4(s * 2.)'), plain + 1)
+  })
+
   test(`${label}: rgb and packed targets`, async () => {
     const link = prepare(`in vec2 uv; out vec4 color; void main() { color = vec4(uv * 1.5, uv.x * uv.y, .6); }`), B = 0x5a5a5a5a
     const shade = (x, y) => { const u = at(UV[1], x, y), v = at(UV[2], x, y); return [f32(u * 1.5), f32(v * 1.5), f32(u * v), f32(.6)] }

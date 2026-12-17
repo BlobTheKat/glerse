@@ -545,6 +545,11 @@ const indexed = e => {
 
 const place = e => {
   const { kind, type, object, index } = e
+  // Read-only: hoisted expressions are never assigned to.
+  if (hoisted?.has(e)) {
+    const p = hoisted.get(e)
+    return { ...p, cell: i => ({ get: p.cell(i).get }) }
+  }
   if (kind == 'ref') return storage(e.ref)
   if (kind == 'field') return part(place(object), type, object.type.fields.slice(0, index).flatMap(f => flat(f.type)).length)
   if (kind == 'index') return indexed(e)
@@ -567,6 +572,8 @@ let called                // functions that are called by others
 let used                  // globals that functions refer to
 let samplings             // Map from keys to calls of texture functions, see sampling()
 let places                // Map from variables to places. Those of local variables are only valid in their function
+let invariants            // Map from IR expressions to whether they are invariant, see hoist()
+let hoisted               // Map from hoisted IR expressions to their places, or null while they are computed
 
 // Space for n scalars. Those that are not uniform are aligned to 16 bytes.
 const reserve = (n, uniform) => {
@@ -969,7 +976,7 @@ const EXPRESSIONS = {
     : binary(op, left.type, right.type, ...operands([left, right]))
 }
 // Returns the nodes of an expression, after emitting its effects.
-const value = e => EXPRESSIONS[e.kind] ? EXPRESSIONS[e.kind](e) : read(place(e))
+const value = e => hoisted?.has(e) ? read(hoisted.get(e)) : EXPRESSIONS[e.kind] ? EXPRESSIONS[e.kind](e) : read(place(e))
 
 const condition = e => STRICT && e.type.name != 'bool' ? error(`Expected a bool, not ${e.type.name}`) : value(e)[0]
 
@@ -1212,6 +1219,53 @@ const scanFunction = fn => {
 
 // ---- Module ----
 
+// ---- Invariants ----
+// A pipeline sets uniforms and flat inputs once per call, so they are the same for every quad of the call, in every lane.
+// So is any expression without effects that reads only those and constants. hoist() computes the largest such
+// expressions once, into the static memory, and every function then reads them from there. Trees never trap, so
+// computing them where the shader would not, as in a branch that no lane takes, changes nothing. Derivatives of them
+// are 0 either way, as all lanes are the same.
+
+const EXPRESSION_KINDS = new Set([...Object.keys(EXPRESSIONS), 'ref', 'field', 'index', 'swizzle'])
+const isInvariantVar = v => {
+  const key = globalKey(v), { quals } = v
+  return isConstant(v) || !owned.has(v) && !written.has(key) && !!(quals.uniform || quals.const && !v.init
+    || quals.in && (quals.flat || !flat(v.type).includes('float')))
+}
+const isInvariant = e => {
+  if (!invariants.has(e)) invariants.set(e, e.kind == 'const' || !effects.has(e)
+    && (e.kind == 'ref' ? isInvariantVar(e.ref) : EXPRESSION_KINDS.has(e.kind) && children(e).every(isInvariant)))
+  return invariants.get(e)
+}
+// Whether it reads a variable that is not a constant: if not, it's constant already, or an index that must stay one.
+const varies = e => e.kind == 'ref' ? !isConstant(e.ref) : e.kind != 'const' && children(e).some(varies)
+// Whether it computes anything, rather than only reading from places.
+const computes = e => e.kind == 'unary' ? e.op != '+' || computes(e.arg)
+  : /^(binary|cond|call)$/.test(e.kind) || e.kind == 'index' && e.index.kind != 'const'
+  || e.kind == 'construct' && e.args.some(a => flat(a.type).some(b => b != e.type.base))
+  || e.kind != 'const' && children(e).some(computes)
+// The largest invariant expressions in an IR node that are worth hoisting.
+const findInvariant = (n, found) => {
+  // Samplers are places, not values: only their index may be hoisted.
+  if (EXPRESSION_KINDS.has(n.kind) && isInvariant(n) && !n.type.dim) {
+    if (count(n.type) && varies(n) && computes(n)) found.push(n)
+    return
+  }
+  for (const c of children(n)) if (c && typeof c == 'object') findInvariant(c, found)
+}
+// Generates the function that computes the invariant expressions of all functions, which a pipeline calls before the
+// quads. Initializers of globals are constant already.
+const hoist = () => {
+  const found = []
+  for (const fn of functions.keys()) fn.body.map(s => findInvariant(s, found))
+  const slots = new Map(found.map(e => [e, inMemory(e.type, reserve(count(e.type)), false)]))
+  const f = generate({ wasmParams: [IX4], wasmResults: [], full: true }, () => {
+    for (const [e, p] of slots) releasing(() => write(p, value(e), true))
+  })
+  hoisted = slots
+  return f
+}
+
 // Resets the globals that do not belong to the host.
 const initialize = () => {
   for (const [key, v] of globals) if (!isInterface(v) && !isConstant(v)) releasing(() => {
@@ -1270,8 +1324,9 @@ const assemble = (exported, linked) => {
   ])
 }
 
-// Compiles the functions in `exports`, as in compile(), and what they use. Returns what compiling the rest needs.
-const prepare = (ir, exports) => {
+// Compiles the functions in `exports`, as in compile(), and what they use. Returns what compiling the rest needs, with
+// `hoist`, the function from hoist() if `invariant` and it computes anything, or null.
+const prepare = (ir, exports, invariant) => {
   memoryEnd = 0
   segments = []
   functions = new Map
@@ -1286,6 +1341,8 @@ const prepare = (ir, exports) => {
   used = new Set
   samplings = new Map
   places = new Map
+  invariants = new Map
+  hoisted = null
 
   const available = STRICT ? [...new Set(ir.functions)] : ir.functions, isMain = f => f.name == 'main'
   const matches = (f, name) => f.name == name || signature(f) == name
@@ -1309,12 +1366,16 @@ const prepare = (ir, exports) => {
     }
   }
 
+  let hoister = invariant && hoist()
   const reset = generate({ wasmParams: [IX4], wasmResults: [], full: true }, initialize)
   functions.forEach(generateFunction)
+  hoisted = null
   const resets = reset.code.length > 1
   if (resets) functions.set(reset, reset)
+  if (hoister?.code.length > 1) functions.set(hoister, hoister)
+  else hoister = null
   return {
-    available, entries, layout, reset, resets,
+    available, entries, layout, reset, resets, hoist: hoister,
     state: { memoryEnd, segments, functions, helpers, imports, globals, written, dynamic, owned, effects, called, used, samplings, places }
   }
 }
@@ -1833,25 +1894,35 @@ const COMPARE = {
 }
 const compare = (name = 'always', a, b, integer) => name == 'always' ? int(-1) : name == 'never' ? int(0)
   : STRICT && !COMPARE[name] ? error(`Unknown compare function '${name}'`) : node(COMPARE[name][+!!integer], a, b)
-// GPUBlendState, with shared src and dst.
+// GPUBlendState, with shared src. dst(c) returns channel c of the destination, shared, and is only called for channels
+// that are used. Factors that are 0 or 1 cost nothing: a term times 0 is dropped, as GPUs do, even if it is NaN.
 const blendValues = (state, src, dst, constant) => fill(4, c => {
   const { operation = 'add', srcFactor = 'one', dstFactor = 'zero' } = (c < 3 ? state.color : state.alpha) || {}
+  const is = (n, v) => isConst(n) && n.value == v
   const factor = name => {
     const [, inverse, what] = /^(one-minus-)?(.*)$/.exec(name)
     const x = what == 'zero' ? float(0) : what == 'one' ? float(1) : what == 'src' ? src[c] : what == 'src-alpha' ? src[3]
-      : what == 'dst' ? dst[c] : what == 'dst-alpha' ? dst[3] : what == 'constant' ? float(constant[c])
-      : what == 'src-alpha-saturated' ? c < 3 ? least(src[3], sub(float(1), dst[3])) : float(1)
+      : what == 'dst' ? dst(c) : what == 'dst-alpha' ? dst(3) : what == 'constant' ? float(constant[c])
+      : what == 'src-alpha-saturated' ? c < 3 ? least(src[3], sub(float(1), dst(3))) : float(1)
       : error(`Unknown blend factor '${name}'`)
-    return inverse ? sub(float(1), x) : x
+    return !inverse ? x : isConst(x) ? float(1 - x.value) : sub(float(1), x)
   }
-  if (operation == 'min' || operation == 'max') return (operation == 'min' ? least : most)(src[c], dst[c])
-  const s = mul(src[c], factor(srcFactor)), d = mul(dst[c], factor(dstFactor))
-  return operation == 'add' ? add(s, d) : operation == 'subtract' ? sub(s, d) : operation == 'reverse-subtract' ? sub(d, s)
+  if (operation == 'min' || operation == 'max') return (operation == 'min' ? least : most)(src[c], dst(c))
+  // null for a term that is 0.
+  const term = (name, value) => {
+    const f = factor(name)
+    return is(f, 0) ? null : is(f, 1) ? value() : mul(value(), f)
+  }
+  const s = term(srcFactor, () => src[c]), d = term(dstFactor, () => dst(c))
+  const zero = float(0)
+  return operation == 'add' ? s && d ? add(s, d) : s || d || zero
+    : operation == 'subtract' ? d ? s ? sub(s, d) : neg(d) : s || zero
+    : operation == 'reverse-subtract' ? s ? d ? sub(d, s) : neg(s) : d || zero
     : error(`Unknown blend operation '${operation}'`)
 })
 
 // Generates the function gm_pipeline.
-const generatePipeline = ({ entries, layout, reset, resets }, config) => {
+const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => {
   const {
     perspective = false, inputs = {}, uniforms = {}, targets = [], blendConstant = [0, 0, 0, 0],
     depthScale = 1e-19, frontFacing = true
@@ -1902,6 +1973,11 @@ const generatePipeline = ({ entries, layout, reset, resets }, config) => {
     placeOf('gl_FrontFacing')?.cell(0).set(frontFacing == 'frag' ? node(I_NE, splat(fetch(I32, frag, 40)), int(0)) : int(frontFacing ? -1 : 0))
     const pointCoord = placeOf('gl_PointCoord')
     if (pointCoord) write(pointCoord, [float(.5), float(.5)], true)
+    // What depends only on the uniforms and flat inputs, now that they are set.
+    if (hoist) {
+      emit(int(-1))
+      code.push(CALL, hoist)
+    }
 
     // Targets, with the address of their first pixel, and what they write.
     let ordinal = 0
@@ -2030,11 +2106,9 @@ const generatePipeline = ({ entries, layout, reset, resets }, config) => {
         let src = fill(4, c => out[c] ? share(kind == 'unorm' ? clamp(out[c], float(0), float(1)) : kind == 'snorm' ? clamp(out[c], float(-1), float(1)) : out[c])
           : integer ? int(c == 3) : float(c == 3))
         if (blend && !integer) {
-          const dst = fill(4, c => {
-            const part = format.parts.find(p => p.channel == c)
-            return part ? share(decode(part, fromBytes(format.bpp, loaded, part))) : float(c == 3)
-          })
-          src = blendValues(blend, src, dst, blendConstant)
+          const dst = [], dstOf = c => dst[c] ??= (part => part ? share(decode(part, fromBytes(format.bpp, loaded, part)))
+            : float(c == 3))(format.parts.find(p => p.channel == c))
+          src = blendValues(blend, src, dstOf, blendConstant)
         }
         const writes = enabled.map(part => ({ part, value: share(encode(part, src[part.channel])), lanes }))
         writeQuad(at, format.bpp, loaded, format.packed ? [packedWrite(format, loaded, writes)] : writes)
@@ -2059,7 +2133,7 @@ const generatePipeline = ({ entries, layout, reset, resets }, config) => {
 // - scratchSize: the bytes of static memory that each instance needs.
 // - globals: as from compile(), with offsets from the static memory.
 export const pipeline = (ir, { entry = 'main' } = {}) => {
-  const prepared = prepare(ir, [entry]), scratchSize = ceil(memoryEnd / 16) * 16
+  const prepared = prepare(ir, [entry], true), scratchSize = ceil(memoryEnd / 16) * 16
   // config: see the README. Resolves to { bytes, module, instance, pipeline }, with the function in `pipeline`.
   // link.compile(config) returns only the bytes, at once. It needs no memory or scratch, only `shared`: whether the memory is.
   const compile = config => {
