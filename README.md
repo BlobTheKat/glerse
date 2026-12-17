@@ -1,6 +1,6 @@
 # glerse
 
-A tiny GLSL ES 3.00 parser. It produces a typed IR with names already resolved, meant as the input to a WGSL or WASM backend. A [WASM backend](#wasm-backend) and a [WGSL backend](#wgsl-backend) are included, as well as a [direct build](#direct-build) that compiles GLSL to WASM without the IR. Built-ins are supplied by the caller, so you can define your own kinds of shader.
+A tiny GLSL ES 3.00 parser. It produces a typed IR with names already resolved, meant as the input to a WGSL or WASM backend. A [WASM backend](#wasm-backend), a [tileshader backend](#tileshader-backend) that runs four invocations at once with SIMD WASM and a [WGSL backend](#wgsl-backend) are included, as well as a [direct build](#direct-build) that compiles GLSL to WASM without the IR. Built-ins are supplied by the caller, so you can define your own kinds of shader.
 
 ```js
 import { parse, builtins } from 'glerse'
@@ -9,8 +9,8 @@ const { structs, globals, functions } = parse(source, builtins.es300Fragment)  /
 
 ## Files
 
-- `src/`: the sources. `glerse.js` is the parser, `glerse-wasm.js` and `glerse-wgsl.js` are the backends. `glerse-direct.js` and `glerse-direct-wasm.js` are the direct build's parser and code generator.
-- `dst/`: the minified files that the package exports. `npm run build` writes `glerse.min.js`, `glerse-wasm.min.js`, `glerse-wgsl.min.js` and `glerse-direct.min.js`, and `npm run build:lax` writes [`glerse.lax.min.js`](#lax-build), [`glerse-wasm.lax.min.js`](#wasm-backend), [`glerse-wgsl.lax.min.js`](#wgsl-backend) and [`glerse-direct.lax.min.js`](#direct-build). Run them after changing `src/`.
+- `src/`: the sources. `glerse.js` is the parser, `glerse-wasm.js`, `glerse-tileshader.js` and `glerse-wgsl.js` are the backends. `glerse-direct.js` and `glerse-direct-wasm.js` are the direct build's parser and code generator.
+- `dst/`: the minified files that the package exports. `npm run build` writes `glerse.min.js`, `glerse-wasm.min.js`, `glerse-tileshader.min.js`, `glerse-wgsl.min.js` and `glerse-direct.min.js`, and `npm run build:lax` writes [`glerse.lax.min.js`](#lax-build), [`glerse-wasm.lax.min.js`](#wasm-backend), [`glerse-tileshader.lax.min.js`](#tileshader-backend), [`glerse-wgsl.lax.min.js`](#wgsl-backend) and [`glerse-direct.lax.min.js`](#direct-build). Run them after changing `src/`.
 - `test/`: `npm test` builds and tests its own variants of the parser. For the WGSL backend it compares the output with `test/wgsl/snapshot.json` (`UPDATE_SNAPSHOT=1` writes a new one after an intended change) and validates it with naga if `deno` is installed. `WGSL_GPU=1` also runs each test shader in WebGL2 and its WGSL in WebGPU in headless Chrome, and compares the pixels. `node test/wgsl/bench.mjs` times the backend.
 
 ## Build switches
@@ -121,6 +121,123 @@ shader.get('color')    // [0, 0.501..., 0.500..., 1]
 
 - `STRICT`: when `true`, type errors that the parser does not find, such as `float x = true;`, throw a `TypeError`. When `false`, there are no checks, and the size is 17.6 / 7.8 KB. `npm run build:lax` writes this build as `dst/glerse-wasm.lax.min.js`, available as `glerse/wasm/lax`, with `SAFE` as it is in the source.
 - `SAFE`: when `true`, shaders are predictable where GLSL leaves the outcome undefined: indices are clamped, `x % 0` is 0, and variables without an initializer are 0. When `false`, an index out of range accesses other variables or traps, `x % 0` traps for scalars, and variables start with leftover values, also from earlier invocations. Anything that GLSL ES 3.00 defines is the same in both. The size hardly changes. Shaders only get much faster if they have large arrays without an initializer, which are otherwise cleared at each declaration.
+
+## Tileshader backend
+
+`glerse/tileshader` compiles the IR to a WebAssembly module that uses simd128 to run four invocations at once, one in each 32-bit lane. It has the same `compile` and `env` as the [WASM backend](#wasm-backend), builds in the derivatives and [texture sampling](#textures), and can also compile a shader into a [pipeline](#pipelines) for the software rasteriser of [Gamma](https://github.com/project-locus/gamma). It is a separate file without dependencies, 43.5 / 18.5 KB minified / gzipped.
+
+```js
+import { parse, builtins } from 'glerse'
+import { compile, instantiate } from 'glerse/tileshader'
+
+const shader = await instantiate(compile(parse(source, builtins.es300Fragment), { textures: { uImage: 'rgba8unorm' } }))
+shader.set('uImage', address)    // of a gm_texture in shader.memory
+shader.set('uSize', [640, 480])  // uniforms are shared by all lanes
+shader.set('gl_FragCoord', [[0.5, 0.5, 0, 1], [0.5, 1.5, 0, 1], [1.5, 0.5, 0, 1], [1.5, 1.5, 0, 1]])
+shader.exports.main()  // four invocations, here a 2x2 quad of pixels
+shader.get('color')    // [[r, g, b, a], [r, g, b, a], [r, g, b, a], [r, g, b, a]]
+shader.get('color', 2) // [r, g, b, a] of lane 2
+```
+
+**Lanes** are a 2x2 quad, down first, then right: lane 2 * dx + dy. `dFdy` is lane 1 - lane 0 for lanes 0 and 1, and lane 3 - lane 2 for lanes 2 and 3. `dFdx` is lane 2 - lane 0 for lanes 0 and 2, and lane 3 - lane 1 for lanes 1 and 3. `fwidth` is `abs(dFdx) + abs(dFdy)`. These are fine derivatives, computed in all lanes even where some do not run, as GLSL leaves derivatives in divergent control flow undefined. Whether lane 1 is one pixel up or down on screen is the host's choice, through the `gl_FragCoord` it sets: lane 1 should have the larger `y` for `dFdy` to have the usual sign.
+
+**Memory**: each entry of `globals` also has `lanes`. With 1, the global is a uniform or a built-in constant without a value: its scalars take 4 bytes, shared by all lanes, as in the WASM backend. With 4, each scalar takes 16 bytes, one for each lane: scalar `i` of lane `k` is at `offset + 16 * i + 4 * k`. Bools are 0 or 1 in memory, as for the host.
+
+**Host API**: `get(name, lane)` returns the scalars of one lane, or for globals with 4 `lanes` and no `lane` given, four arrays. `set(name, values, lane)` takes a number or a flat array, which goes to all lanes or to `lane`, or four arrays, one per lane. For a scalar, four numbers are one per lane too. Uniforms ignore `lane`.
+
+**Calls**: exports take nothing and return nothing, as WebAssembly cannot pass `v128` to JS. Each entry of `exports` has the byte offsets `paramsAt` and `resultsAt` of the scalars of the parameters and results, 16 bytes each, as above. `call(name, ...args)` writes them, runs the export and returns the results as four flat arrays, one per lane: each argument is a number for all lanes, or an array of four numbers, one per lane.
+
+```js
+const shader = await instantiate(compile(parse('int f(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }')))
+shader.call('f', [0, 1, 4, 10])  // [[0], [0], [6], [45]]
+```
+
+**Invocations**: each call of an export runs all four lanes. Lanes that take different paths through `if`, `?:`, `&&`, `||`, loops and `switch` run under a mask: each path runs if any lane takes it, and lanes outside it keep their values. `break`, `continue`, `return` and `discard` take lanes out of the mask until the end of the loop, iteration, function or invocation. After a `discard`, bit `k` of `shader.exports.discarded.value` is 1 if lane `k` discarded.
+
+**Imports** have the same signatures and calling convention as in the WASM backend, and are called once for each lane that runs the call, in lane order, with the scalars of that lane. `Math` functions are called once per lane too, which makes them the slowest part of most shaders.
+
+**Differences** from the WASM backend:
+
+- `dFdx`, `dFdy` and `fwidth` are built in, not imported. So are the functions for 2D textures, and samplers are addresses.
+- Nothing traps. Integer division is done in `f64`, which is exact. Indices into arrays in memory are always clamped, also with `SAFE = false`, as lanes that do not run may hold any index. `x / 0` is `x` and `x % 0` is 0 in both builds, and the smallest int / -1 is itself, as in the WASM backend.
+- Variable shifts and integer division go through small helper functions, as simd128 has no instructions for them.
+- Arrays with more than 8 scalars that are indexed by a non-constant are kept in memory, rather than 4.
+
+On a raymarcher, it renders about 1.8 times as fast as the WASM backend in Node. The gain depends on how often the lanes of a quad take different paths, and on how many `Math` functions the shader calls.
+
+### Textures
+
+There are no texture units. The value of a sampler is the address of a `gm_texture` (see [pipelines](#pipelines)) in the memory of the module: the options, the size, the number of layers and levels, the range of levels, and the address of each level. All of it is read at run time. Only the pixel format of each sampler is compiled in, from `textures`, an option of `compile` and of [`link`](#pipelines):
+
+```js
+textures: { uImage: 'rgba8unorm', uList: ['r8unorm', 'rgba16float'], uNone: null }
+```
+
+- The keys are the names of uniforms. One with several samplers, i.e. an array or struct, takes one format for all or an array with one for each, in order. Samplers that the shader does not use need none.
+- `null` is for a sampler without a texture, which must be given explicitly. It reads as (0, 0, 0, 1) without using the address. Any other sampler that is read must have the address of a valid descriptor.
+- Functions with sampler parameters work for samplers of different formats, which then costs a few comparisons of addresses per call. Calls that name the uniform directly have no such cost. Samplers in arrays need a constant index.
+
+**Functions**: all of GLSL ES 3.00 for `sampler2D` and `sampler2DArray`, also with `i` and `u`: `texture`, `textureProj`, `textureLod`, `textureGrad` and their combinations, also with `Offset` and bias, `texelFetch`, `texelFetchOffset` and `textureSize`. A `sampler2D` reads layer 0. Those for 3D, cube and shadow samplers are still imports from `env`, as a `gm_texture` cannot describe them.
+
+**Filters** are those that Gamma sets up in WebGL for the options. Integer and depth formats always use the nearest texel of level 0. For others, `UPSCALE_SMOOTH`, `DOWNSCALE_SMOOTH` and `MIPMAP_SMOOTH` choose the filter, and `ANISOTROPY` takes up to 16 samples. The implicit level is computed once for each quad, from lanes 0, 1 and 2. `texelFetch` clamps coordinates out of range, so nothing outside of a valid texture is read.
+
+**Formats** are those of [targets](#pipelines) except `stencil8`, plus `rgb9e5ufloat`. Float samplers read unorm, snorm, float and depth formats, with the depth in `r`. `usampler` reads uint and `isampler` sint formats.
+
+### Pipelines
+
+The `gm_*` structs are those of [`src/gm_raster.h`](src/gm_raster.h). The rasteriser that implements the rest of that header is not part of glerse, but of [Gamma](https://github.com/project-locus/gamma).
+
+`pipeline(ir)` compiles a fragment shader into a `gm_pipeline`: `void (const gm_tile *, const gm_mask *, const gm_frag *)`, called from the C rasteriser for each primitive in a tile. It compiles everything that depends only on the shader, and returns `link(config)`. That compiles the rest from the state of a draw (formats of targets and textures, blending, depth and stencil, how inputs and uniforms are fed), then assembles and instantiates the module.
+
+```js
+import { parse, builtins } from 'glerse'
+import { pipeline } from 'glerse/tileshader'
+
+const link = pipeline(parse(source, builtins.es300Fragment))
+const scratch = malloc(link.scratchSize)  // per worker, aligned to 16
+const { pipeline: fn, module } = await link({
+  memory, scratch,                        // the rasteriser's memory, shared or not
+  perspective: true,
+  inputs: { uv: 2, tint: { plane: 4, flat: true } },
+  uniforms: { uColor: { bindings: 0 }, uTex: { bindings: 16 }, uOffset: { sprite: 48 } },
+  targets: [
+    { format: 'rgba8unorm', blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } },
+    { format: 'depth32float', depthCompare: 'greater', depthWriteEnabled: true }
+  ],
+  textures: { uTex: 'rgba8unorm' }        // uTex is the address of a gm_texture, here at byte 16 of the bindings
+})
+table.set(index, fn)  // the gm_pipeline of a gm_draw is this index in the rasteriser's table
+```
+
+For each quad of the tile that the mask covers, the pipeline:
+
+1. Sets the inputs from the planes of the `gm_frag`, and `gl_FragCoord` from the tile and `inv_w`.
+2. Tests depth and stencil, if the shader does not write `gl_FragDepth`. A quad with no lane left to write skips the shader. Lanes that fail a test still run it when the shader can discard and the stencil state writes, as they write the stencil unless they discard.
+3. Runs the shader on all four lanes, so that derivatives also hold for lanes outside the mask.
+4. Tests depth and stencil if the shader wrote `gl_FragDepth`, then writes depth for the lanes that passed both tests, and the stencil for all lanes that are covered and did not discard.
+5. Blends and writes each colour target, for the lanes that passed the tests.
+
+**config**:
+
+- `memory`: the `WebAssembly.Memory` of the rasteriser. `scratch`: the address of `link.scratchSize` bytes for the static memory of this instance: globals, large arrays, spilled parameters and constant tables. Each worker that shares the memory needs its own.
+- `env`: the imports of the shader, if it has any, as for `instantiate`. They are called once per lane.
+- `textures`: the format of each sampler, see [Textures](#textures). Link again for textures with other formats. Other properties of a texture need no new pipeline.
+- `perspective`: `gm_frag.perspective`, compiled in. Interpolated inputs are then divided by `inv_w`.
+- `inputs`: `{ name: plane }` or `{ name: { plane, flat } }`. Scalar `i` of the input comes from `planes[plane + i]`. Ints, `flat` inputs and those with `flat: true` take the raw 32 bits of `v`, once per call. Inputs that are not listed keep what is in the static memory.
+- `uniforms`: `{ name: { sprite: offset } }` or `{ name: { bindings: offset } }`. Before the quads, each is copied from that byte offset of `gm_frag.sprite` or `gm_frag.bindings` to the static memory, with 4 bytes per scalar as in `link.globals`. Others keep what the host writes at `scratch + offset`. Names that the shader does not use are ignored.
+- `targets`: one per slot of `gm_target`, in order. Each has a `format`, by its WebGPU name. A colour target writes the output with `layout(location = output)`, or the output named `output`. By default, `output` is the number of colour targets before it. Colour targets may have a `blend`, a `GPUBlendState`, and a `writeMask`, a `GPUColorWrite` (15 by default). The depth/stencil target may have `depthCompare` and `depthWriteEnabled`. The stencil is not part of the config: each call reads the one-bit state of `gm_frag.stencil` (bits 0-3 `IF_SET`, `IF_UNSET`, `UNSET`, `SET`, and bits 4-6 the stencil bit they apply to, as in `gm_stencil_test` and `gm_stencil_write`), and 0 tests and writes nothing. Slots whose `base` is `NULL` are skipped, and an absent depth/stencil buffer passes its tests.
+- `blendConstant` (`[0, 0, 0, 0]`).
+- `depthScale` (`1e-19`): the fragment depth, also `gl_FragCoord.z`, is `depthScale * inv_w`. `gl_FragCoord.w` is `inv_w`.
+- `frontFacing` (`true`): `gl_FrontFacing`, or `'frag'` to read it from `gm_frag.front`.
+
+**Formats**: `r`, `rg`, `rgb`, `rgba` with `8unorm`, `8snorm`, `8uint`, `8sint`, `16unorm`, `16snorm`, `16uint`, `16sint`, `16float`, `32uint`, `32sint`, `32float`, plus `bgra8unorm`, `rgb565unorm`, `rgba4unorm`, `rgb5a1unorm`, `rgb10a2unorm`, `rg11b10ufloat`, `depth16unorm`, `depth24plus` (24-bit depth in the high 3 bytes), `depth24plus-stencil8` (the same, with the stencil in the low byte), `depth32float`, `depth32float-stencil8` (8 bytes: depth, stencil, 3 bytes of padding) and `stencil8`. `rgb` formats have a fourth, unused channel, so `rgb8unorm` takes 4 bytes. Packed formats are laid out as the packed types of WebGL: `UNSIGNED_SHORT_5_6_5`, `_4_4_4_4` and `_5_5_5_1`, `UNSIGNED_INT_2_10_10_10_REV`, `_10F_11F_11F_REV` and, for textures only, `_5_9_9_9_REV`. Unorm and snorm values are rounded to nearest, with halves to even. Blending applies to float, unorm and snorm targets. Integer outputs are truncated to their bytes.
+
+`link` resolves to `{ bytes, module, instance, pipeline }`. To share the compiled code between workers, post `module` to them and instantiate it with `{ math: Math, env: { ...env, memory, scratch: new WebAssembly.Global({ value: 'i32' }, address) } }`. `link.compile(config)` returns only the `bytes`, without waiting. It takes `shared: true` for a shared memory instead of `memory` and `scratch`. `link.globals` lists the shader's globals as `compile` does, with offsets from `scratch`.
+
+**Build switches** at the top of `src/glerse-tileshader.js`, both `true` by default:
+
+- `STRICT`: as in the WASM backend. When `false`, the size is 40.9 / 17.4 KB. `npm run build:lax` writes this build as `dst/glerse-tileshader.lax.min.js`, available as `glerse/tileshader/lax`.
+- `SAFE`: when `true`, variables without an initializer are 0. When `false`, they start with leftover values, also from earlier invocations. Shaders only get much faster if they have large arrays without an initializer.
 
 ## Direct build
 

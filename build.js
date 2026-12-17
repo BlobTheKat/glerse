@@ -1,7 +1,7 @@
-// node build.js        dst/glerse.min.js, dst/glerse-wasm.min.js, dst/glerse-wgsl.min.js and dst/glerse-direct.min.js, with the
-//                      switches as they are in src/
-// node build.js lax    dst/glerse.lax.min.js, with the switches in LAX, dst/glerse-wasm.lax.min.js and dst/glerse-wgsl.lax.min.js,
-//                      without checks, and dst/glerse-direct.lax.min.js, with the switches in DIRECT_LAX
+// node build.js        dst/glerse.min.js, dst/glerse-wasm.min.js, dst/glerse-tileshader.min.js, dst/glerse-wgsl.min.js and
+//                      dst/glerse-direct.min.js, with the switches as they are in src/
+// node build.js lax    dst/glerse.lax.min.js, with the switches in LAX, dst/glerse-wasm.lax.min.js, dst/glerse-tileshader.lax.min.js and
+//                      dst/glerse-wgsl.lax.min.js, without checks, and dst/glerse-direct.lax.min.js, with the switches in DIRECT_LAX
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { minify } from 'terser'
@@ -49,10 +49,12 @@ export const build = (switches = {}, file) => minified(configure(switches, file)
 if (process.argv[1] == fileURLToPath(import.meta.url)) {
   const files = process.argv[2] == 'lax' ? {
       'glerse.lax.min.js': await build(LAX), 'glerse-wasm.lax.min.js': await build({ STRICT: false }, 'src/glerse-wasm.js'),
+      'glerse-tileshader.lax.min.js': await build({ STRICT: false }, 'src/glerse-tileshader.js'),
       'glerse-wgsl.lax.min.js': await build({ STRICT: false }, 'src/glerse-wgsl.js'),
       'glerse-direct.lax.min.js': await build(DIRECT_LAX, DIRECT)
     }
     : { 'glerse.min.js': await build(), 'glerse-wasm.min.js': await minified(read('src/glerse-wasm.js')),
+      'glerse-tileshader.min.js': await minified(read('src/glerse-tileshader.js')),
       'glerse-wgsl.min.js': await minified(read('src/glerse-wgsl.js')), 'glerse-direct.min.js': await build({}, DIRECT) }
   for (const file in files) {
     writeFileSync(new URL('dst/' + file, import.meta.url), files[file])
