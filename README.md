@@ -124,7 +124,7 @@ shader.get('color')    // [0, 0.501..., 0.500..., 1]
 
 ## Tileshader backend
 
-`glerse/tileshader` compiles the IR to a WebAssembly module that uses simd128 to run four invocations at once, one in each 32-bit lane. It has the same `compile` and `env` as the [WASM backend](#wasm-backend), builds in the derivatives and [texture sampling](#textures), and can also compile a shader into a [pipeline](#pipelines) for the software rasteriser of [Gamma](https://github.com/project-locus/gamma). It is a separate file without dependencies, 43.5 / 18.5 KB minified / gzipped.
+`glerse/tileshader` compiles the IR to a WebAssembly module that uses simd128 to run four invocations at once, one in each 32-bit lane. It has the same `compile` and `env` as the [WASM backend](#wasm-backend), builds in the derivatives and [texture sampling](#textures), and can also compile a shader into a [pipeline](#pipelines) for the software rasteriser of [Gamma](https://github.com/project-locus/gamma). It is a separate file without dependencies, 45.9 / 19.6 KB minified / gzipped.
 
 ```js
 import { parse, builtins } from 'glerse'
@@ -154,7 +154,9 @@ shader.call('f', [0, 1, 4, 10])  // [[0], [0], [6], [45]]
 
 **Invocations**: each call of an export runs all four lanes. Lanes that take different paths through `if`, `?:`, `&&`, `||`, loops and `switch` run under a mask: each path runs if any lane takes it, and lanes outside it keep their values. `break`, `continue`, `return` and `discard` take lanes out of the mask until the end of the loop, iteration, function or invocation. After a `discard`, bit `k` of `shader.exports.discarded.value` is 1 if lane `k` discarded.
 
-**Imports** have the same signatures and calling convention as in the WASM backend, and are called once for each lane that runs the call, in lane order, with the scalars of that lane. `Math` functions are called once per lane too, which makes them the slowest part of most shaders.
+**Imports** have the same signatures and calling convention as in the WASM backend, and are called once for each lane that runs the call, in lane order, with the scalars of that lane. The module `math` is not imported.
+
+**Math**: trigonometry, exponentials and the like are computed with simd128 in `f32`, as exact as GLSL ES 3.00 asks for (4.5.1): `exp(x)` and `exp2(x)` within 3 + 2 * |x| ULP, `log` and `log2` within 3 ULP, or 2^-21 from 0.5 to 2, and `pow(x, y)` as `exp2(y * log2(x))`. Trigonometry has no limits in GLSL. Here, the error of `sin` and `cos` is about 1e-7 up to a few thousand and 1e-6 at 1e5. It grows quickly above 1e6, where results soon are meaningless, though always from -1 to 1. The last bits differ from the WASM backend, which uses the JS `Math` functions, so noise such as `fract(sin(x) * 43758.5453)` has another pattern. Denormal numbers count as 0. `pow(x, y)` is undefined in GLSL if `x` is negative. Here it is multiplied out if `y` is a constant integer from 1 to 8, and NaN otherwise.
 
 **Differences** from the WASM backend:
 
@@ -163,7 +165,7 @@ shader.call('f', [0, 1, 4, 10])  // [[0], [0], [6], [45]]
 - Variable shifts and integer division go through small helper functions, as simd128 has no instructions for them.
 - Arrays with more than 8 scalars that are indexed by a non-constant are kept in memory, rather than 4.
 
-On a raymarcher, it renders about 1.8 times as fast as the WASM backend in Node. The gain depends on how often the lanes of a quad take different paths, and on how many `Math` functions the shader calls.
+On a raymarcher, it renders about 1.8 times as fast as the WASM backend in Node. The gain depends on how often the lanes of a quad take different paths, and is larger if the shader uses functions such as `sin` or `pow`.
 
 ### Textures
 
@@ -232,11 +234,11 @@ For each quad of the tile that the mask covers, the pipeline:
 
 **Formats**: `r`, `rg`, `rgb`, `rgba` with `8unorm`, `8snorm`, `8uint`, `8sint`, `16unorm`, `16snorm`, `16uint`, `16sint`, `16float`, `32uint`, `32sint`, `32float`, plus `bgra8unorm`, `rgb565unorm`, `rgba4unorm`, `rgb5a1unorm`, `rgb10a2unorm`, `rg11b10ufloat`, `depth16unorm`, `depth24plus` (24-bit depth in the high 3 bytes), `depth24plus-stencil8` (the same, with the stencil in the low byte), `depth32float`, `depth32float-stencil8` (8 bytes: depth, stencil, 3 bytes of padding) and `stencil8`. `rgb` formats have a fourth, unused channel, so `rgb8unorm` takes 4 bytes. Packed formats are laid out as the packed types of WebGL: `UNSIGNED_SHORT_5_6_5`, `_4_4_4_4` and `_5_5_5_1`, `UNSIGNED_INT_2_10_10_10_REV`, `_10F_11F_11F_REV` and, for textures only, `_5_9_9_9_REV`. Unorm and snorm values are rounded to nearest, with halves to even. Blending applies to float, unorm and snorm targets. Integer outputs are truncated to their bytes.
 
-`link` resolves to `{ bytes, module, instance, pipeline }`. To share the compiled code between workers, post `module` to them and instantiate it with `{ math: Math, env: { ...env, memory, scratch: new WebAssembly.Global({ value: 'i32' }, address) } }`. `link.compile(config)` returns only the `bytes`, without waiting. It takes `shared: true` for a shared memory instead of `memory` and `scratch`. `link.globals` lists the shader's globals as `compile` does, with offsets from `scratch`.
+`link` resolves to `{ bytes, module, instance, pipeline }`. To share the compiled code between workers, post `module` to them and instantiate it with `{ env: { ...env, memory, scratch: new WebAssembly.Global({ value: 'i32' }, address) } }`. `link.compile(config)` returns only the `bytes`, without waiting. It takes `shared: true` for a shared memory instead of `memory` and `scratch`. `link.globals` lists the shader's globals as `compile` does, with offsets from `scratch`.
 
 **Build switches** at the top of `src/glerse-tileshader.js`, both `true` by default:
 
-- `STRICT`: as in the WASM backend. When `false`, the size is 40.9 / 17.4 KB. `npm run build:lax` writes this build as `dst/glerse-tileshader.lax.min.js`, available as `glerse/tileshader/lax`.
+- `STRICT`: as in the WASM backend. When `false`, the size is 43.9 / 18.8 KB. `npm run build:lax` writes this build as `dst/glerse-tileshader.lax.min.js`, available as `glerse/tileshader/lax`.
 - `SAFE`: when `true`, variables without an initializer are 0. When `false`, they start with leftover values, also from earlier invocations. Shaders only get much faster if they have large arrays without an initializer.
 
 ## Direct build

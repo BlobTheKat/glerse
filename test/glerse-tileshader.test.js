@@ -109,6 +109,47 @@ for (const { label, strict, safe, parse, define, builtins: { es300, es300Fragmen
     })
     assert.deepEqual(bad, [])
   })
+  test(`${label}: math functions are as exact as GLSL asks for`, async () => {
+    const names = 'sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp exp2 log log2'.split(' '), f32 = Math.fround
+    const c = compile(parse(names.map(f => `float ${f}_(float x){return ${f}(x);}`).join('') + 'float pow_(float x,float y){return pow(x,y);} float atan2_(float y,float x){return atan(y,x);}'))
+    const s = await instantiate(c), reference = f => f == 'exp2' ? x => 2 ** x : Math[f], MIN = 2 ** -126
+    assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(c.bytes)), [])
+    const ulp = x => 2 ** (Math.max(Math.floor(Math.log2(Math.abs(x))), -126) - 23)
+    // The largest error. GLSL has no limits for trigonometry: those here are what it should be.
+    const limit = (f, want, x, y) => /^exp/.test(f) ? (3 + 2 * Math.abs(x)) * ulp(want)
+      : /^log/.test(f) ? x >= .5 && x <= 2 ? 2 ** -21 : 3 * ulp(want)
+      : f == 'pow' ? (4 + 4 * Math.abs(y * Math.log2(x))) * ulp(want) + 1e-30
+      : f == 'tan' ? 8 * ulp(want) * (1 + Math.abs(want)) + 4e-7 : 4e-7 * Math.max(1, Math.abs(want)) * (/nh$|sh$/.test(f) ? 1 + Math.abs(x) : 1)
+    const check = (f, ...args) => s.call(f + '_', ...args).forEach(([got], k) => {
+      const a = args.map(v => v[k]), want = reference(f)(...a)
+      // Results that are denormal can be 0
+      assert.ok(Object.is(got, f32(want)) || Math.abs(got - want) <= limit(f, want, ...a) || Math.abs(want) < MIN && Math.abs(got) <= MIN, `${f}(${a}): got ${got} want ${want}`)
+    })
+    const random = (lo, hi) => LANES.map(() => f32(lo + rnd() * (hi - lo))), same = x => LANES.map(() => x)
+    const ranges = { asin: [-1, 1], acos: [-1, 1], atanh: [-1, 1], acosh: [1, 50], log: [0, 50], log2: [0, 50], sin: [-9999, 9999], cos: [-9999, 9999], tan: [-30, 30], exp: [-105, 90], exp2: [-150, 129] }
+    for (let i = 0; i < 500; i++) {
+      for (const f of names) check(f, random(...ranges[f] || [-20, 20]))
+      for (const f of ['log', 'log2']) check(f, random(.4, 2.1))
+      check('pow', random(0, 9), random(-30, 30)); check('pow', random(0, 1), random(0, 9)); check('atan2', random(-5, 5), random(-5, 5))
+    }
+    // Infinite, NaN or around the largest and smallest results
+    const special = [0, -0, 1, -1, Infinity, -Infinity, NaN, .5, -2, 2, 8]
+    for (const x of special) {
+      for (const f of names) check(f, same(x))
+      for (const y of special) { if (Math.abs(x) < Infinity || Math.abs(y) == Infinity || y != y) check('atan2', same(x), same(y)); if (x > 0 && (x < Infinity || y)) check('pow', same(x), same(y)) }
+    }
+    for (let k = -40; k <= 40; k++) { check('exp2', same(f32(128 + k * 2 ** -17))); check('exp2', same(f32(-126 + k * 2 ** -17))); check('exp', same(f32(88.72284 + k * 2 ** -17))); check('exp', same(f32(-87.33654 + k * 2 ** -17))) }
+    const exact = (f, x, want) => s.call(f + '_', ...x.map(same)).forEach(([got]) => assert.equal(got, want, `${f}(${x})`))
+    exact('sin', [0], 0); exact('cos', [0], 1); exact('tanh', [1000], 1); exact('tanh', [-1000], -1); exact('pow', [0, 0], 1); exact('pow', [0, 3], 0)
+    for (let n = -126; n < 128; n++) { exact('exp2', [n], 2 ** n); exact('log2', [2 ** n], n) }
+    // sin and cos stay in range, also where they are meaningless
+    for (const f of ['sin', 'cos']) for (let x = 1; x < 3e38; x *= 1.37) s.call(f + '_', same(f32(x))).forEach(([y]) => {
+      assert.ok(Math.abs(y) <= 1, `${f}(${f32(x)}) is ${y}`)
+      if (x < 1e6) assert.ok(Math.abs(y - Math[f](f32(x))) < (x < 1e5 ? 2e-6 : 1e-4), `${f}(${f32(x)}) is ${y}`)
+    })
+    const p = await build(Array.from({ length: 8 }, (_, i) => `float p${i + 1}(float x){return pow(x,${i + 1}.);}`).join(''))
+    for (let n = 1; n < 9; n++) close(p.call('p' + n, [-1.5, 0, 3, -2]).flat(), [-1.5, 0, 3, -2].map(x => x ** n), `pow(x, ${n}.)`, 1e-6)
+  })
   test(`${label}: half floats, all values`, async () => {
     const s = await build('vec2 u(uint x){return unpackHalf2x16(x);} uint p(vec2 x){return packHalf2x16(x);}')
     const ref = h => { const e = h >> 10 & 31, m = h & 1023; return (h >> 15 ? -1 : 1) * (e == 31 ? m ? NaN : Infinity : e ? 2 ** (e - 25) * (1024 + m) : m * 2 ** -24) }
@@ -246,12 +287,13 @@ for (const { label, strict, safe, parse, define, builtins: { es300, es300Fragmen
   t('unreachable index out of range', 'float f(int i){float a[8]; a[0]=3.; if(i>5) a[(0,-1)]=1.; return a[0];}', [1], 3)
   each('nested conditionals with effects', 'int c; int g(int x){c+=x; return x;} int f(int n){c=0; int r=n>0?(n>1?g(1):g(2)+(n>0&&g(3)>2?g(4):0)):(n<-1||g(5)>9?g(6):g(7)); return r*100+c;}',
     [[[1], 609], [[0], 712], [[2], 101], [[-2], 606]])
+  // That uses the JS Math functions, so the last bits of sin() differ: hash() can't multiply it by as much as usual.
   test(`${label}: raymarcher, compared with the scalar backend`, async () => {
     const src = `#version 300 es
     precision highp float; uniform vec2 uRes; uniform float uTime; out vec4 color;
     struct Hit { float d; int id; };
     mat2 rot(float a){ float c=cos(a), s=sin(a); return mat2(c,-s,s,c); }
-    float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43.7585); }
     Hit scene(vec3 p){ p.xz *= rot(uTime); vec3 q=abs(p)-vec3(.6); float box=length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.)-.1; float fl=p.y+1.; return box<fl?Hit(box,1):Hit(fl,2); }
     vec3 normal(vec3 p){ vec2 e=vec2(1e-3,0); return normalize(vec3(scene(p+e.xyy).d-scene(p-e.xyy).d, scene(p+e.yxy).d-scene(p-e.yxy).d, scene(p+e.yyx).d-scene(p-e.yyx).d)); }
     void main(){ vec2 uv=(2.*gl_FragCoord.xy-uRes)/uRes.y; vec3 ro=vec3(0,.5,-4), rd=normalize(vec3(uv,2)); float t=0.; Hit h;
@@ -264,7 +306,7 @@ for (const { label, strict, safe, parse, define, builtins: { es300, es300Fragmen
     for (let y = 0; y < 16; y += 2) for (let x = 0; x < 32; x += 2) {
       const coords = LANES.map(k => [x + (k >> 1) + .5, y + (k & 1) + .5, 0, 1])
       s.set('gl_FragCoord', coords); s.exports.main()
-      coords.forEach((coord, k) => { r.set('gl_FragCoord', coord); r.exports.main(); close(s.get('color', k), r.get('color'), `pixel ${coord}`, 1e-5) })
+      coords.forEach((coord, k) => { r.set('gl_FragCoord', coord); r.exports.main(); close(s.get('color', k), r.get('color'), `pixel ${coord}`, 5e-5) })
     }
   })
 }

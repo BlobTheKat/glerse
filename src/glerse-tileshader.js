@@ -26,8 +26,7 @@
 // Control flow: lanes that take different paths run under a mask, and a path that no lane takes is skipped. Writes from
 // lanes that are not running are blended away.
 //
-// Imports: `math` is the JS Math object, or anything with the same (f64) functions. `env` has the built-ins that only the
-// host can provide, as in glerse-wasm, with the same signatures: they are called once for each lane that runs the call.
+// Imports: `env` has the built-ins that only the host can provide, as in glerse-wasm, with the same signatures: they are called once for each lane that runs the call.
 // Derivatives are built in, and so are the texture functions for sampler2D and sampler2DArray (also i and u), which read the
 // gm_texture descriptors from the memory.
 //
@@ -84,7 +83,8 @@ const F_CEIL = 0xfd67, F_FLOOR = 0xfd68, F_TRUNC = 0xfd69, F_NEAREST = 0xfd6a
 const I_ABS = 0xfda0, I_NEG = 0xfda1, I_BITMASK = 0xfda4, I_SHL = 0xfdab, I_SHR_S = 0xfdac, I_SHR_U = 0xfdad
 const I_ADD = 0xfdae, I_SUB = 0xfdb1, I_MUL = 0xfdb5, I_MIN_S = 0xfdb6, I_MIN_U = 0xfdb7, I_MAX_S = 0xfdb8, I_MAX_U = 0xfdb9
 const F_ABS = 0xfde0, F_NEG = 0xfde1, F_SQRT = 0xfde3, F_ADD = 0xfde4, F_SUB = 0xfde5, F_MUL = 0xfde6, F_DIV = 0xfde7
-const F_MIN = 0xfde8, F_MAX = 0xfde9, D_DIV = 0xfdf3
+const F_MIN = 0xfde8, F_MAX = 0xfde9
+const D_DIV = 0xfdf3
 const TRUNC_S = 0xfdf8, TRUNC_U = 0xfdf9, CONVERT_S = 0xfdfa, CONVERT_U = 0xfdfb
 const D_TRUNC_S = 0xfdfc, D_TRUNC_U = 0xfdfd, D_CONVERT_S = 0xfdfe, D_CONVERT_U = 0xfdff
 
@@ -191,17 +191,122 @@ let helpers   // Map from names to { wasmParams, wasmResults, locals, code }
 
 const parameter = (type, i) => ({ ...tree(type, [], [LOCAL_GET, ...uleb(i)]), fixed: 2 })
 const helper = (key, params, results, body) => {
-  if (!helpers.has(key)) helpers.set(key, { wasmParams: params, wasmResults: results, locals: [], code: [...capture(() => emit(body())), END] })
+  if (!helpers.has(key)) {
+    // It's generated in the middle of another function, but has its own locals.
+    const saved = [locals, live, free]
+    locals = [...params]
+    live = []
+    free = {}
+    const code = [...capture(() => emit(body())), END]
+    helpers.set(key, { wasmParams: params, wasmResults: results, locals: locals.slice(params.length), code })
+    ;[locals, live, free] = saved
+  }
   return helpers.get(key)
 }
 // Applies `f` to the lanes of each parameter, one lane at a time.
 const perLane = (type, n, f) => LANES.reduce((v, k) =>
   tree(type, [v, f(fill(n, i => lane(parameter(type, i), k)))], [0xfd, type == FX4 ? F_REPLACE : I_REPLACE, k]), parameter(type, 0))
 
-const math = (name, ...args) => tree(FX4, args, [CALL, helper(name + args.length, args.map(() => FX4), [FX4], () => {
-  const fn = importFunction('math', name, args.map(() => F64), [F64])
-  return perLane(FX4, args.length, lanes => tree(F32, [tree(F64, lanes.map(x => tree(F64, [x], [F64_PROMOTE])), [CALL, fn])], [F32_DEMOTE]))
-})], 20)
+// Exponentials, trigonometry and the like, in f32x4. GLSL ES 3.00 (4.5.1) allows errors of 3 + 2 * |x| ULP for exp and exp2, and of
+// 3 ULP for log and log2, or 2 ** -21 from .5 to 2. pow is as exact as exp2(y * log2(x)), and trigonometry has no limits.
+// Denormal numbers count as 0.
+const polynomial = (x, coefficients) => coefficients.map(float).reduce((p, c) => add(mul(p, x), c))
+const signOf = x => and(x, float(-0))
+
+// The sine and cosine of x - n * PI / 2, which is about PI / 4 at most, and n as integers.
+const quadrant = x => {
+  const n = toTemp(node(F_NEAREST, mul(x, float(2 / PI))))
+  // PI / 2 in parts with few bits, so that products with n are exact. n can be off by one if |x| is large. The limits only matter
+  // if it's so large that nothing is left.
+  const r = toTemp(clamp([1.5, .0703125, 4.8351287841796875e-4, 3.1385570764541626e-7, 6.07710062827671e-11].reduce((r, part) =>
+    sub(r, mul(n, float(part))), x), float(-1), float(1))), u = toTemp(mul(r, r))
+  return [
+    toTemp(add(r, mul(mul(r, u), polynomial(u, [-1.9515295891e-4, 8.3321608736e-3, -.16666654611])))),
+    toTemp(add(sub(float(1), mul(u, float(.5))), mul(mul(u, u), polynomial(u, [2.443315711809948e-5, -1.388731625493765e-3, .04166664568298827])))),
+    node(TRUNC_S, n)
+  ]
+}
+const isOdd = n => node(I_NE, mask(n, 1), int(0))
+const sine = (x, quarters) => {
+  let [s, c, n] = quadrant(x)
+  n = toTemp(node(I_ADD, n, int(quarters)))
+  return node(XOR, select(isOdd(n), c, s), shl(mask(n, 2), 30))
+}
+// 2 ** (n + f), or infinity if x > high, or 0 if x < low. f is at most .5.
+const scaled = (x, n, f, low, high) => {
+  f = share(f)
+  const p = add(float(1), mul(f, polynomial(f, [1.5403495e-4, 1.33907354e-3, 9.61823755e-3, .0555035743, .240226498, .693147188])))
+  const bits = node(I_ADD, toBits(p), shl(node(TRUNC_S, n), 23))
+  return select(node(F_GT, x, float(high)), float(Infinity), fromBits(node(ANDNOT, bits, node(F_LT, x, float(low)))))
+}
+const exp2 = x => {
+  const n = toTemp(node(F_NEAREST, x = share(x)))
+  return scaled(x, n, sub(x, n), -126, 127.99999)
+}
+const exp = x => {
+  const n = toTemp(node(F_NEAREST, mul(x = share(x), float(Math.LOG2E))))
+  // LN2 in two parts, the first with few bits
+  return scaled(x, n, mul(sub(sub(x, mul(n, float(.693359375))), mul(n, float(-2.12194440e-4))), float(Math.LOG2E)), -87.33654, 88.72283)
+}
+// log(x), or log2(x). Exact for powers of 2 with log2.
+const logarithm = (x, binary) => {
+  x = share(x)
+  // x = 2 ** e * m, with m from sqrt(.5) to sqrt(2).
+  const bits = toBits(x), e = toTemp(shift(I_SHR_S, node(I_SUB, bits, toBits(float(Math.SQRT1_2))), 23))
+  const m = toTemp(fromBits(node(I_SUB, bits, shl(e, 23)))), n = toTemp(node(CONVERT_S, e))
+  const t = toTemp(div(sub(m, float(1)), add(m, float(1)))), u = toTemp(mul(t, t))
+  const log = mul(t, polynomial(u, [.29926254153, .39974772736, .66666816147, 1.9999999986].map(c => binary ? c * Math.LOG2E : c)))
+  const sum = binary ? add(n, log) : add(mul(n, float(.693359375)), add(log, mul(n, float(-2.12194440e-4))))
+  const result = select(node(F_LT, x, float(2 ** -126)), float(-Infinity), select(node(F_LT, x, float(Infinity)), sum, x))
+  // All bits are set for negative numbers and NaN, which is a NaN.
+  return or(result, not(node(F_GE, x, float(0))))
+}
+const log = x => logarithm(x)
+const arctangent = (y, x) => {
+  const LARGE = float(3.4e38), a = toTemp(least(abs(y = share(y)), LARGE)), b = toTemp(least(abs(x = share(x)), LARGE))
+  const t = toTemp(div(least(a, b), most(most(a, b), float(2 ** -126))))
+  const r = toTemp(mul(t, polynomial(toTemp(mul(t, t)),
+    [-.00469321545, .0242521916, -.0594861031, .0991427312, -.14019474, .199697228, -.333319907, .999999901])))
+  const q = toTemp(select(node(F_GT, a, b), sub(float(PI / 2), r), r))
+  return or(select(shift(I_SHR_S, toBits(x), 31), sub(float(PI), q), q), signOf(y))
+}
+// sqrt(1 - x * x)
+const cathetus = x => sqrt(mul(sub(float(1), x), add(float(1), x)))
+const reciprocal = x => div(float(1), x)
+const MATH = {
+  sin: x => sine(x, 0), cos: x => sine(x, 1),
+  tan: x => {
+    const [s, c, n] = quadrant(x), odd = toTemp(isOdd(n))
+    return div(select(odd, neg(c), s), select(odd, s, c))
+  },
+  asin: x => arctangent(x, cathetus(x)), acos: x => arctangent(cathetus(x), x), atan: x => arctangent(x, float(1)), atan2: arctangent,
+  // Near 0, the error of these is relative to 1.
+  sinh: x => {
+    const e = toTemp(exp(abs(x)))
+    return node(XOR, mul(sub(e, reciprocal(e)), float(.5)), signOf(x))
+  },
+  cosh: x => {
+    const e = toTemp(exp(abs(x)))
+    return mul(add(e, reciprocal(e)), float(.5))
+  },
+  // Not infinity / infinity
+  tanh: x => {
+    const e = toTemp(exp(clamp(mul(x, float(2)), float(-40), float(40))))
+    return div(sub(e, float(1)), add(e, float(1)))
+  },
+  asinh: x => {
+    const a = toTemp(abs(x))
+    return or(log(add(a, sqrt(add(mul(a, a), float(1))))), signOf(x))
+  },
+  acosh: x => log(add(x, mul(sqrt(sub(x, float(1))), sqrt(add(x, float(1)))))),
+  atanh: x => mul(log(div(add(float(1), x), sub(float(1), x))), float(.5)),
+  exp, exp2, log, log2: x => logarithm(x, true),
+  // 0 ** 0 is 1, as it's not 0 * infinity.
+  pow: (x, y) => exp2(mul(most(logarithm(x, true), float(-1e30)), y))
+}
+const math = (name, ...args) => tree(FX4, args, [CALL, helper(name, args.map(() => FX4), [FX4], () => MATH[name](...args.map((_, i) => parameter(FX4, i))))], 20)
+// x ** n for a small integer, also if x is negative.
+const power = (x, n) => n < 2 ? x : n % 2 ? mul(x = share(x), power(x, n - 1)) : mul(x = share(power(x, n / 2)), x)
 
 // Shifts each lane by its own amount.
 const shifter = op => helper('shift' + op, [IX4, IX4], [IX4], () => perLane(IX4, 2, ([a, b]) => tree(I32, [a, b], [op])))
@@ -587,10 +692,10 @@ const whole = (names, signatures, f) => names.split` `.map(name => signatures.sp
   TYPES.M.map((_, i) => INTRINSICS.set(`${name}(${[...s].map(c => TYPES[c][i] || TYPES[c][0])})`, f))))
 const componentwise = (names, signatures, f) => whole(names, signatures, args => each(f, ...args))
 
-'sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp log log2'.split` `.map(name => componentwise(name, 'G', x => math(name, x)))
+'sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp exp2 log log2'.split` `.map(name => componentwise(name, 'G', x => math(name, x)))
 componentwise('atan', 'GG', (y, x) => math('atan2', y, x))
-componentwise('pow', 'GG', (x, y) => math('pow', x, y))
-componentwise('exp2', 'G', x => math('pow', float(2), x))
+// x ** y is undefined for x < 0, but constants such as 2 are common and work everywhere.
+componentwise('pow', 'GG', (x, y) => [1, 2, 3, 4, 5, 6, 7, 8].includes(y.value) ? power(x, y.value) : math('pow', x, y))
 componentwise('radians', 'G', x => mul(x, float(PI / 180)))
 componentwise('degrees', 'G', x => mul(x, float(180 / PI)))
 componentwise('sqrt', 'G', sqrt)
@@ -1968,7 +2073,7 @@ export const pipeline = (ir, { entry = 'main' } = {}) => {
     const { memory, scratch = 0, env = {} } = config
     const bytes = compile({ ...config, shared: typeof SharedArrayBuffer != 'undefined' && memory.buffer instanceof SharedArrayBuffer })
     const { module, instance } = await WebAssembly.instantiate(bytes,
-      { math: Math, env: { ...env, memory, scratch: new WebAssembly.Global({ value: 'i32' }, scratch) } })
+      { env: { ...env, memory, scratch: new WebAssembly.Global({ value: 'i32' }, scratch) } })
     return { bytes, module, instance, pipeline: instance.exports.pipeline }
   }
   link.compile = compile
@@ -1985,7 +2090,7 @@ export const pipeline = (ir, { entry = 'main' } = {}) => {
 // - call(name, ...args) runs an export with the scalars of its parameters, each a number or four numbers, one per lane,
 //   and returns the scalars of its results, as four arrays.
 export const instantiate = async ({ bytes, globals, exports: entries }, env = {}) => {
-  const { instance } = await WebAssembly.instantiate(bytes, { math: Math, env }), { exports } = instance, { memory } = exports
+  const { instance } = await WebAssembly.instantiate(bytes, { env }), { exports } = instance, { memory } = exports
   // Calls view.get* or view.set* for each scalar of a lane, `step` bytes apart.
   const access = (bases, at, step, values) => {
     const view = new DataView(memory.buffer), result = []
