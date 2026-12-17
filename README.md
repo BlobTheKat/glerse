@@ -211,7 +211,9 @@ const { pipeline: fn, module } = await link({
 table.set(index, fn)  // the gm_pipeline of a gm_draw is this index in the rasteriser's table
 ```
 
-Once per call, the pipeline copies the uniforms and sets the flat inputs (those declared `flat`, and those without floats). It then computes every expression of the shader that has no effects and reads only these and constants, and keeps the results in the static memory. The shader reads them from there instead of computing them for each quad. They are computed even if the shader would not reach them, which is safe as nothing traps.
+Once per call, the pipeline copies the uniforms and sets the flat inputs (those declared `flat`, and those without floats). It then computes every expression of the shader that has no effects and reads only these and constants, and keeps the results, which the shader then reads instead of computing them for each quad. They are computed even if the shader would not reach them, which is safe as nothing traps. `link.invariants` is how many such expressions there are.
+
+The entry and the reset of globals are compiled into the pipeline itself, not called. Globals that no other function uses live in locals of the pipeline rather than in the static memory: inputs that `inputs` lists, `gl_FragCoord`, `gl_FrontFacing`, `gl_PointCoord`, outputs and the shader's own globals. So `link.globals` gives the offsets that the host can use for uniforms and for inputs that are not listed, but the pipeline may not read or write the static memory of others.
 
 Then, for each quad of the tile that the mask covers, the pipeline:
 

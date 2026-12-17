@@ -84,7 +84,7 @@ const I_ABS = 0xfda0, I_NEG = 0xfda1, I_BITMASK = 0xfda4, I_SHL = 0xfdab, I_SHR_
 const I_ADD = 0xfdae, I_SUB = 0xfdb1, I_MUL = 0xfdb5, I_MIN_S = 0xfdb6, I_MIN_U = 0xfdb7, I_MAX_S = 0xfdb8, I_MAX_U = 0xfdb9
 const F_ABS = 0xfde0, F_NEG = 0xfde1, F_SQRT = 0xfde3, F_ADD = 0xfde4, F_SUB = 0xfde5, F_MUL = 0xfde6, F_DIV = 0xfde7
 const F_MIN = 0xfde8, F_MAX = 0xfde9
-const D_DIV = 0xfdf3
+const D_DIV = 0xfdf3, I8_NARROW_U = 0xfd66, I16_NARROW_S = 0xfd85
 const TRUNC_S = 0xfdf8, TRUNC_U = 0xfdf9, CONVERT_S = 0xfdfa, CONVERT_U = 0xfdfb
 const D_TRUNC_S = 0xfdfc, D_TRUNC_U = 0xfdfd, D_CONVERT_S = 0xfdfe, D_CONVERT_U = 0xfdff
 
@@ -361,8 +361,10 @@ let regions               // label depths of the code that lanes run under a mas
 // all of them, and those that leave the function.
 let entire, kills, exits
 
-// The first parameter of a function is its mask: the lanes that run, -1 in each.
-const MASK = 0
+// The local with the mask: the lanes that run, -1 in each. It's the first parameter of a function, or a local of a pipeline.
+let MASK
+// Label of the block that `return` leaves in the entry of a pipeline, which is generated inline, or null.
+let inlineExit
 
 const emit = n => {
   n.args.map(emit)
@@ -991,6 +993,7 @@ const evaluate = e => {
 
 // Returns from the current function with the given nodes, or zeros.
 const leave = (nodes = current.wasmResults.map(t => constant(t, 0))) => {
+  if (inlineExit != null) return branch(BR, inlineExit)  // void main(): no results
   const { resultsAt, resultBases } = current
   nodes.map((n, i) => resultsAt != null ? store(toMemory(resultBases[i], n), resultsAt + i * 16) : emit(n))
   code.push(RETURN)
@@ -1135,6 +1138,8 @@ const generate = (f, body) => {
   regions = []
   entire = true
   kills = exits = 0
+  MASK = 0
+  inlineExit = null
   body()
   code.push(END)
   f.code = code
@@ -1253,24 +1258,29 @@ const findInvariant = (n, found) => {
   }
   for (const c of children(n)) if (c && typeof c == 'object') findInvariant(c, found)
 }
-// Generates the function that computes the invariant expressions of all functions, which a pipeline calls before the
-// quads. Initializers of globals are constant already.
-const hoist = () => {
+// The invariant expressions of the functions that a pipeline calls get places in the static memory, as these functions
+// are compiled before the pipeline. Those of the entry, which is generated inline, are listed in `inline` and get locals.
+// Initializers of globals are constant already.
+const hoist = (entry, inline) => {
   const found = []
-  for (const fn of functions.keys()) fn.body.map(s => findInvariant(s, found))
-  const slots = new Map(found.map(e => [e, inMemory(e.type, reserve(count(e.type)), false)]))
-  const f = generate({ wasmParams: [IX4], wasmResults: [], full: true }, () => {
-    for (const [e, p] of slots) releasing(() => write(p, value(e), true))
-  })
-  hoisted = slots
-  return f
+  for (const fn of functions.keys()) fn.body.map(s => findInvariant(s, fn == entry ? inline : found))
+  return new Map(found.map(e => [e, inMemory(e.type, reserve(count(e.type)), false)]))
+}
+// Globals that functions other than the entry use.
+const usedBy = fns => {
+  const keys = new Set, visit = n => {
+    if (n.kind == 'ref' && !owned.has(n.ref)) keys.add(globalKey(n.ref))
+    for (const c of children(n)) if (c && typeof c == 'object') visit(c)
+  }
+  fns.map(fn => fn.body.map(visit))
+  return keys
 }
 
 // Resets the globals that do not belong to the host.
 const initialize = () => {
   for (const [key, v] of globals) if (!isInterface(v) && !isConstant(v)) releasing(() => {
     const p = places.get(key), { value, init } = v
-    if (value) value.length > BULK ? bulk(p, data(v.type, value)) : write(p, constants(v), true)
+    if (value) value.length > BULK && p.memory ? bulk(p, data(v.type, value)) : write(p, constants(v), true)
     else if (init) assignTo(p, init, true)
     else if (SAFE && written.has(key)) clear(p)
   })
@@ -1324,9 +1334,10 @@ const assemble = (exported, linked) => {
   ])
 }
 
-// Compiles the functions in `exports`, as in compile(), and what they use. Returns what compiling the rest needs, with
-// `hoist`, the function from hoist() if `invariant` and it computes anything, or null.
-const prepare = (ir, exports, invariant) => {
+// Compiles the functions in `exports`, as in compile(), and what they use. Returns what compiling the rest needs.
+// For a pipeline (`pipeline` is true, and `exports` is its entry), the entry and the reset of globals are not compiled,
+// as generatePipeline() generates them inline, and invariant expressions are found (see hoist()).
+const prepare = (ir, exports, pipeline) => {
   memoryEnd = 0
   segments = []
   functions = new Map
@@ -1366,26 +1377,34 @@ const prepare = (ir, exports, invariant) => {
     }
   }
 
-  let hoister = invariant && hoist()
+  if (pipeline) {
+    const [entry] = entries, main = functions.get(entry), inline = []
+    if (STRICT && (entry.params.length || count(entry.type))) error(`The entry of a pipeline must be void ${entry.name}()`)
+    const hoists = hoist(entry, inline)
+    functions.delete(entry)
+    hoisted = hoists
+    functions.forEach(generateFunction)
+    hoisted = null
+    return {
+      available, entries, layout, main, hoists, inline, shared: usedBy([...functions.keys()]),
+      state: { memoryEnd, segments, functions, helpers, imports, globals, written, dynamic, owned, effects, called, used, samplings, places }
+    }
+  }
   const reset = generate({ wasmParams: [IX4], wasmResults: [], full: true }, initialize)
   functions.forEach(generateFunction)
-  hoisted = null
   const resets = reset.code.length > 1
   if (resets) functions.set(reset, reset)
-  if (hoister?.code.length > 1) functions.set(hoister, hoister)
-  else hoister = null
-  return {
-    available, entries, layout, reset, resets, hoist: hoister,
-    state: { memoryEnd, segments, functions, helpers, imports, globals, written, dynamic, owned, effects, called, used, samplings, places }
-  }
+  return { available, entries, layout, reset, resets }
 }
 // Makes the module compiled by prepare() the current one again, without what was added to it since.
 const restore = ({ state }) => {
-  ({ memoryEnd, globals, written, dynamic, owned, effects, called, used, samplings, places } = state)
+  ({ memoryEnd, globals, written, dynamic, owned, effects, called, used } = state)
   segments = [...state.segments]
   functions = new Map(state.functions)
   helpers = new Map(state.helpers)
   imports = new Map(state.imports)
+  samplings = new Map(state.samplings)
+  places = new Map(state.places)
 }
 
 // Compiles the result of parse(). `exports` lists the functions to export, by name or by signature such as 'f(vec2,int)'.
@@ -1545,6 +1564,16 @@ const fromBytes = (bpp, loaded, part) => bpp == 4 && part.size == 1 ? mask(shr(l
   })
   return indices.some(i => i < 16) ? [shuffle2(chunk, int(0), indices)] : []
 }).reduce(or)
+// Whether a format is 4 unorm bytes, as rgba8unorm and bgra8unorm: packUnorm8() encodes all of a quad at once.
+const isUnorm8 = ({ bpp, parts }) => bpp == 4 && parts.length == 4 && parts.every(p => p.size == 1 && p.kind == 'unorm')
+// The bytes of such a quad, from its 4 channels as floats, which need no clamping: the narrows saturate, to 0 for NaN as
+// well. Each channel is rounded to nearest, then narrowed to the bytes [c0 of lanes 0-3, c1 of lanes 0-3, ...] in the
+// order of their offsets, and one shuffle makes them pixels.
+const packUnorm8 = ({ parts }, channels) => {
+  const [a, b, c, d] = [...parts].sort((p, q) => p.offset - q.offset).map(p => node(TRUNC_S, node(F_NEAREST, mul(channels[p.channel], float(255)))))
+  const bytes = tree(IX4, [tree(IX4, [a, b], opcode(I16_NARROW_S)), tree(IX4, [c, d], opcode(I16_NARROW_S))], opcode(I8_NARROW_U))
+  return tree(IX4, [bytes, bytes], [0xfd, SHUFFLE, ...fill(16, i => (i & 3) * 4 + (i >> 2))])
+}
 // Writes the parts in `writes` ([{ part, value, lanes }]) to the lanes of a quad at `at`, which held `loaded`. Values and
 // lanes must be shared.
 const writeQuad = (at, bpp, loaded, writes) => loaded.map((chunk, j) => {
@@ -1921,19 +1950,28 @@ const blendValues = (state, src, dst, constant) => fill(4, c => {
     : error(`Unknown blend operation '${operation}'`)
 })
 
-// Generates the function gm_pipeline.
-const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => {
+// Generates the function gm_pipeline, with the entry of the shader and the reset of globals inline: globals that only
+// these use become locals, if they are not set by the host, and so do invariant expressions of the entry.
+const generatePipeline = ({ layout, main, hoists, inline, shared }, config) => {
   const {
     perspective = false, inputs = {}, uniforms = {}, targets = [], blendConstant = [0, 0, 0, 0],
     depthScale = 1e-19, frontFacing = true
   } = config
-  const main = functions.get(entries[0]), { discards } = main
+  const { fn: entry, discards } = main
   const find = name => [...globals].find(([, v]) => v.name == name)
   const placeOf = name => places.get(find(name)?.[0])
   const late = places.has('gl_FragDepth') && written.has('gl_FragDepth')
+  const newLocals = type => inLocals(type, flat(type).map(b => allocate(wasmType(b))))
 
-  return generate({ wasmParams: [I32, I32, I32], wasmResults: [], full: true }, () => {
+  const f = generate({ wasmParams: [I32, I32, I32], wasmResults: [], full: true, fn: entry }, () => {
     const tile = local(0), mask = local(1), frag = local(2)
+    MASK = allocate(IX4)
+    setLocal(MASK, int(-1))
+    // Inputs that the pipeline sets: the listed ones, and the built-ins below. Others keep what is in the static memory.
+    for (const [key, v] of globals) if (places.get(key)?.memory && !isUniform(v) && !v.quals.inout && !shared.has(key)
+      && count(v.type) <= (dynamic.has(key) ? MAX_DYNAMIC : MAX_LOCALS)
+      && (!v.quals.in || (v.builtin ? /^gl_(FragCoord|FrontFacing|PointCoord)$/.test(v.name) : v.name in inputs)))
+      places.set(key, newLocals(v.type))
     // Uniforms are copied to the static memory, from the sprite's record or the draw's bindings.
     const sprite = toTemp(fetch(I32, frag, 0)), bindings = toTemp(fetch(I32, frag, 4))
     for (const name in uniforms) {
@@ -1974,10 +2012,9 @@ const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => 
     const pointCoord = placeOf('gl_PointCoord')
     if (pointCoord) write(pointCoord, [float(.5), float(.5)], true)
     // What depends only on the uniforms and flat inputs, now that they are set.
-    if (hoist) {
-      emit(int(-1))
-      code.push(CALL, hoist)
-    }
+    const invariant = [...hoists, ...inline.map(e => [e, newLocals(e.type)])]
+    for (const [e, p] of invariant) releasing(() => write(p, value(e), true))
+    hoisted = new Map(invariant)
 
     // Targets, with the address of their first pixel, and what they write.
     let ordinal = 0
@@ -2064,12 +2101,15 @@ const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => 
       // The stencil is written on covered lanes that fail the tests too, unless they discard.
       emit(tree(I32, [late ? covered : discards && stencilPart ? and(covered, or(passed, writesStencil)) : and(covered, passed)], opcode(ANY_TRUE)))
       open(IF)
-      if (resets) {
-        emit(int(-1))
-        code.push(CALL, reset)
-      }
-      emit(int(-1))
-      code.push(CALL, main)
+      setLocal(MASK, int(-1))
+      initialize()
+      entire = true
+      kills = exits = 0
+      regions.push(inlineExit = open(BLOCK))
+      block(entry.body)
+      close()
+      regions.pop()
+      inlineExit = null
       close()
       const alive = discards ? toTemp(node(ANDNOT, covered, tree(IX4, [], [GLOBAL_GET, DISCARDS]))) : covered
       const final = late ? toTemp(read(fragDepth)[0]) : depth
@@ -2102,16 +2142,20 @@ const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => 
         emit(slot.base)
         open(IF)
         const at = addressOf(slot), loaded = load(slot, at), integer = isInteger(format.parts[0])
-        const out = read(slot.out), kind = format.parts[0].kind
-        let src = fill(4, c => out[c] ? share(kind == 'unorm' ? clamp(out[c], float(0), float(1)) : kind == 'snorm' ? clamp(out[c], float(-1), float(1)) : out[c])
+        const out = read(slot.out), kind = format.parts[0].kind, packs = isUnorm8(format) && enabled.length == 4
+        // Blending needs clamped values. Otherwise packUnorm8() saturates.
+        let src = fill(4, c => out[c] ? share(kind == 'unorm' && (blend || !packs) ? clamp(out[c], float(0), float(1)) : kind == 'snorm' ? clamp(out[c], float(-1), float(1)) : out[c])
           : integer ? int(c == 3) : float(c == 3))
         if (blend && !integer) {
           const dst = [], dstOf = c => dst[c] ??= (part => part ? share(decode(part, fromBytes(format.bpp, loaded, part)))
             : float(c == 3))(format.parts.find(p => p.channel == c))
           src = blendValues(blend, src, dstOf, blendConstant)
         }
-        const writes = enabled.map(part => ({ part, value: share(encode(part, src[part.channel])), lanes }))
-        writeQuad(at, format.bpp, loaded, format.packed ? [packedWrite(format, loaded, writes)] : writes)
+        if (packs) storeChunk(at, 16, 0, select(lanes, packUnorm8(format, src), loaded[0]))
+        else {
+          const writes = enabled.map(part => ({ part, value: share(encode(part, src[part.channel])), lanes }))
+          writeQuad(at, format.bpp, loaded, format.packed ? [packedWrite(format, loaded, writes)] : writes)
+        }
         close()
       })
       close()
@@ -2125,6 +2169,8 @@ const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => 
     branch(BR_IF, rows)
     close()
   })
+  hoisted = null
+  return f
 }
 
 // Compiles a fragment shader to a gm_pipeline, as far as it can without the state of a draw. Returns
@@ -2133,12 +2179,18 @@ const generatePipeline = ({ entries, layout, reset, resets, hoist }, config) => 
 // - scratchSize: the bytes of static memory that each instance needs.
 // - globals: as from compile(), with offsets from the static memory.
 export const pipeline = (ir, { entry = 'main' } = {}) => {
-  const prepared = prepare(ir, [entry], true), scratchSize = ceil(memoryEnd / 16) * 16
+  const prepared = prepare(ir, [entry], true)
+  // The entry is generated with each link, and may need static memory too: as much for any config, as only places
+  // that are already reserved change. So a link without config measures it.
+  restore(prepared)
+  generatePipeline(prepared, {})
+  const scratchSize = ceil(memoryEnd / 16) * 16
   // config: see the README. Resolves to { bytes, module, instance, pipeline }, with the function in `pipeline`.
   // link.compile(config) returns only the bytes, at once. It needs no memory or scratch, only `shared`: whether the memory is.
   const compile = config => {
     restore(prepared)
     const run = generatePipeline(prepared, config)
+    if (memoryEnd > scratchSize) throw Error('Static memory of a link exceeds scratchSize')
     functions.set(run, run)
     linkTextures(prepared.layout, config.textures)
     return assemble([['pipeline', 0, run]], { shared: !!config.shared })
@@ -2152,6 +2204,7 @@ export const pipeline = (ir, { entry = 'main' } = {}) => {
   }
   link.compile = compile
   link.scratchSize = scratchSize
+  link.invariants = prepared.hoists.size + prepared.inline.length
   link.globals = prepared.layout
   return link
 }

@@ -263,19 +263,40 @@ for (const { label, parse, builtins: { es300Fragment }, pipeline } of variants) 
       return [f32(u * f32(f32(ty) + scale)), f32(g * f32(.1)), u > .3 ? f32(loop + id * .5) : loop, f32(k[id % 3] * scale)]
     }, () => [0, 0, 0, 0])
 
-    // One more function, the one that computes them, only if something is hoisted.
-    const leb = (b, i) => { let n = 0, s = 0; while (b[i] & 128) n |= (b[i++] & 127) << s, s += 7; return [n | b[i] << s, i + 1] }
-    const functions = src => {
-      const b = prepare(`in float x; uniform float s; out vec4 color; void main() { color = ${src}; }`).compile({ targets: [{ format: 'rgba8unorm' }], inputs: { x: 1 } })
-      for (let i = 8; i < b.length;) {
-        const id = b[i], [size, at] = leb(b, i + 1)
-        if (id == 10) return leb(b, at)[0]
-        i = at + size
-      }
+    assert.equal(link.invariants, 4)
+    const invariants = src => prepare(`in float x; uniform float s; out vec4 color; void main() { color = ${src}; }`).invariants
+    assert.deepEqual(['vec4(s)', 'vec4(x * 2.)', 'vec4(s * 2.)', 'vec4(s * x, s + 1., 2. * 3., 0)'].map(invariants), [0, 0, 1, 1])
+  })
+
+  test(`${label}: the entry inline: return, discard in a function, and globals in locals or memory`, async () => {
+    // total only main uses, so it's a local, reset for each quad. color and calls are also used by paint(), so they stay
+    // in memory.
+    const link = prepare(`in vec2 uv; out vec4 color; float total = 1.; int calls;
+      void paint(float v) { calls++; color.g = v; if (v > .6) discard; }
+      void main() {
+        total += uv.y;
+        color = vec4(.1, 0, 0, 1);
+        if (uv.x > .5) { color.b = total * .5; return; }
+        paint(uv.x + .3);
+        color.r = float(calls) * .25;
+        return;
+        color = vec4(0);
+      }`)
+    const view = await draw(link, { inputs: { uv: 1 }, targets: [{ format: 'rgba32float' }] }, { planes: UV, targets: [[16, () => {}]] })
+    const uv = (x, y) => [at(UV[1], x, y), at(UV[2], x, y)], kept = (x, y) => uv(x, y)[0] > .5 || f32(uv(x, y)[0] + f32(.3)) <= f32(.6)
+    check(view, 0, 16, (v, at) => [0, 1, 2, 3].map(i => v.getFloat32(at + 4 * i, true)), (x, y) => {
+      const [u, v] = uv(x, y)
+      return u > .5 ? [f32(.1), 0, f32(f32(1 + v) * .5), 1] : [.25, f32(u + f32(.3)), 0, 1]
+    }, () => [0, 0, 0, 0], kept)
+  })
+
+  test(`${label}: 8-bit unorm targets saturate, with NaN as 0`, async () => {
+    const link = prepare(`in vec2 uv; out vec4 color; void main() { color = vec4(uv.x * 4. - 1., -uv.y, intBitsToFloat(-1), 1e30); }`)
+    const covered = (x, y) => (x + 3 * y) % 4 != 1
+    for (const [format, order] of [['rgba8unorm', [0, 1, 2, 3]], ['bgra8unorm', [2, 1, 0, 3]]]) {
+      const view = await draw(link, { inputs: { uv: 1 }, targets: [{ format }] }, { covered, planes: UV, targets: [fillRgba8(7, 7, 7, 7)] })
+      check(view, 0, 4, (v, at) => order.map(i => v.getUint8(at + i)), (x, y) => [unorm8(f32(f32(at(UV[1], x, y) * 4) - 1)), 0, 0, 255], () => [7, 7, 7, 7], covered)
     }
-    const plain = functions('vec4(s)')
-    assert.equal(functions('vec4(x * 2.)'), plain)
-    assert.equal(functions('vec4(s * 2.)'), plain + 1)
   })
 
   test(`${label}: rgb and packed targets`, async () => {
